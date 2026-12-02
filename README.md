@@ -24,6 +24,7 @@ The current targets are:
 | Original Gemmini | Linalg matmul, batch matmul, and convolution | Gemmini dialect and RISC-V intrinsics | RISC-V ELF and Spike with the Gemmini extension |
 | VelaNPU | `tvela.ternary_matmul` | F-Vela ternary matmul mode | Bare-metal RISC-V ELF and compiler validation |
 | VelaVPU | `tvela.vfrope_q15_chunk` | F-Vela RoPE assembly runtime | Bare-metal RISC-V ELF and compiler validation |
+| Chipyard Gemmini + VPU | PyTorch attention and standalone vector kernels such as RMSNorm, RoPE and SwiGLU | Gemmini matrix instructions and VPU vector instructions | RISC-V Linux or bare-metal ELF |
 
 `F-Vela` and the `fvela-*` names remain in paths, symbols, and Make targets because they are concrete implementation interfaces. This document uses VelaNPU and VelaVPU as the user-facing hardware names.
 
@@ -45,6 +46,8 @@ Run all commands from the repository root.
 
 ~~~bash
 git submodule update --init toolchains/mlir-tools/llvm
+git -C toolchains/mlir-tools/llvm apply \
+  ../patches/0001-bf16-rounding.patch
 cmake -G Ninja \
   -S toolchains/mlir-tools/llvm/llvm \
   -B toolchains/mlir-tools/llvm/build \
@@ -59,6 +62,8 @@ cmake --build toolchains/mlir-tools/llvm/build \
 ~~~
 
 `check-mlir` builds the required LLVM/MLIR components and runs the upstream MLIR test suite.
+The patch corrects BF16 rounding in the pinned MLIR version; apply it once
+after initializing the submodule, before building LLVM/MLIR.
 
 ### Build and test T-Vela
 
@@ -195,6 +200,69 @@ The check target validates the Python reference, T-Vela carrier, ternary mode bi
 
 This README covers T-Vela compilation and compiler validation for VelaNPU. The generated ELF can be integrated with the corresponding VelaNPU hardware environment for system-level evaluation.
 
+### Chipyard BF16 attention (1x16 and 4x8 AccPlain)
+
+T-Vela compiles PyTorch multi-head attention for a Rocket CPU, a VPU, and
+either one 16×16 Gemmini array (`TARGET=1x16`) or four 8×8 arrays sharing
+accelerator memory (`TARGET=4x8`). Gemmini computes the query–key scores
+(`Q @ K.T`) and the probability–value product (`P @ V`) with BF16 matrix
+inputs and FP32 accumulation. In fused attention the VPU computes online
+softmax, rescales the accumulated output, and normalizes and stores each
+completed query block. The ELF runs on the CPU. It contains the control code
+and the RISC-V custom instructions that issue work to both accelerators.
+
+| PyTorch model | Attention definition |
+| --- | --- |
+| `MODEL=torch-sdpa` | `torch.nn.functional.scaled_dot_product_attention` on static tensors, with optional causal masking and zero dropout |
+| `MODEL=torch-attention` | A scaled `Q @ K.T`, last-axis `torch.softmax`, and `P @ V` |
+| `MODEL=fa` | The native causal `tvela::attention` operator, with `QUERY_BASE` for a query window starting partway through the KV sequence |
+| `MODEL=llama2-mha` | Native Llama 2 7B attention with 32 heads, head dimension 128 and one whole-attention measurement interval |
+
+For example, this builds a two-head SDPA model with pipelining and cycle
+timing. The Linux target requires a RISC-V Linux cross compiler. Set
+`RISCV_BIN` to its binary directory when using a standalone checkout.
+
+~~~bash
+make -C toolchains/mlir-tools/example/chipyard-attention \
+  MODEL=torch-sdpa TARGET=1x16 RUNTIME=linux HEADS=2 ROWS=32 SEQUENCE=64 DIM=64 \
+  Q_BLOCK_ROWS=16 KV_BLOCK_ROWS=32 FUSE_ATTENTION=1 PREFILL_LOOPS=0 PIPELINED=1 \
+  PROFILER_TRACE=0 CYCLE_MEASURE=1
+~~~
+
+The example writes `attention.elf` and the intermediate MLIR and LLVM IR to
+`toolchains/mlir-tools/example/chipyard-attention/build/<TARGET>-<MODEL>/`.
+
+| Make option | Effect |
+| --- | --- |
+| `FUSE_ATTENTION=0/1` | For the two ordinary PyTorch forms, choose full score and probability matrices in host memory or blocked online softmax using the shared accumulator. The native `fa` operator already specifies fused attention. |
+| `PIPELINED=0/1` | For fused attention, issue each KV block’s stages in order or issue an independent next-block matmul early so Gemmini and the VPU can overlap. |
+| `PROFILER_TRACE=0/1` | Disable or enable the Gemmini load/execute/store trace on profiler-capable hardware. The program prints the recorded engine, event type, start cycle and end cycle as CSV rows. `TRACE_CAPACITY` is the number of 64-bit records reserved **per Gemmini engine**. |
+| `CYCLE_MEASURE=0/1` | Disable or enable CPU `rdcycle` timing of the attention interval. Timing works with tracing off. `GEMMINI_COUNTER` and `VPU_COUNTERS` independently select the hardware counters. |
+
+For multi-head SDPA prefill, use `PREFILL_LOOPS=0` when tracing or timing
+the whole call. This exposes the accelerator stages to the profiling pass.
+The default compact prefill form places them inside loops, which the
+whole-call profiler currently rejects. On the shared `4x8` target, use
+`ACC_MODE_POLICY=resident-add` for whole-call profiling of native multi-head FA.
+
+The example README describes supported tensor shapes, block sizes, hardware
+parameters and the profiler API. [Chipyard attention guide](toolchains/mlir-tools/example/chipyard-attention/README.md)
+
+### Chipyard VPU kernels
+
+The same toolchain compiles individual PyTorch operations for the VPU on both
+`1x16` and `4x8` targets. For example, `torch.nn.functional.rms_norm` lowers
+to `tvela.rms_norm`, then to `gemmini.vpu_rms_norm` and RISC-V VPU instructions.
+RoPE, SwiGLU and standalone softmax also have their own lowering paths.
+
+~~~bash
+make -C toolchains/mlir-tools/example/chipyard-attention \
+  MODEL=vpu-kernels TARGET=1x16 VPU_KERNEL=rms_norm VPU_NATIVE_TORCH=1 ROWS=3 DIM=64
+~~~
+
+The example produces `build/1x16-vpu-kernels/vpu.elf` under the example
+directory. Use `VPU_KERNEL` to select an operation. [Supported kernels and inputs](toolchains/mlir-tools/example/chipyard-attention/README.md#standalone-vpu-kernels)
+
 ### VelaVPU RoPE
 
 The VelaVPU example preserves one Q1.15 RoPE chunk as a T-Vela operation and lowers it to an assembly runtime call.
@@ -233,6 +301,7 @@ The image shows Linalg input, a high-level Gemmini tiled operation, and low-leve
 | Original Gemmini | INT8/floating-point matmul and convolution, plus batch matmul lowering | MLIR lowering, RISC-V code generation, and selected Spike execution |
 | VelaNPU | Fixed-shape packed ternary matmul | Frontend, MLIR, ELF/symbol, and instruction encoding validation |
 | VelaVPU | One eight-element Q1.15 RoPE chunk | Frontend, MLIR, ELF/symbol/data, and RVV/custom encoding validation |
+| Chipyard Gemmini + VPU | PyTorch multi-head attention and standalone VPU kernels on `1x16` and `4x8` | Frontend recognition, attention issue order and profiler controls, VPU instruction generation and RISC-V ELF builds |
 
 `check-npu` covers dialect verification, bufferization, T-Vela-to-Gemmini conversion, Gemmini ternary lowering, and VelaVPU runtime lowering.
 Each Vela example also provides a `check` target for its frontend-to-ELF contract.
@@ -266,16 +335,21 @@ Generated `build` directories are omitted. The frontend, compiler passes, backen
 
 | Input operation | Conversion |
 | --- | --- |
-| `linalg.matmul` | `gemmini.tile_matmul` |
+| `linalg.matmul` | `gemmini.matmul` for the BF16/FP32 Chipyard targets; otherwise `gemmini.tile_matmul` |
 | `linalg.batch_matmul` | Per-batch subviews followed by matmul conversion |
 | `linalg.conv_2d_nchw_fchw` | Layout conversion followed by `gemmini.tile_conv` |
 | `linalg.conv_2d_nhwc_hwcf` | Flattening followed by `gemmini.tile_conv` |
 | `tvela.ternary_matmul_buffer` | `gemmini.tile_matmul` with `noBias` and `ternary` |
+| `tvela.attention_buffer` | `gemmini.attention`; tiling, the original FA schedule, ACC placement and profiler intervals are lowered together |
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `acc_t` | `i32` | Accumulator and generated bias type; `f32` is used by floating-point paths |
 | `fuse-truncation` | `false` | Folds a matching INT32-to-INT8 result conversion into Gemmini move-out |
+| `target` | empty | Selects the Chipyard attention target, `1x16` or `4x8`; existing non-attention examples retain their original defaults |
+| `fa-q-rows` | `0` | Exact FA query-block override; zero selects the original planner |
+| `fa-kv-rows` | `0` | Exact FA KV-block override; zero selects the original planner |
+| `fa-pipelined` | `true` | Selects the KV-block issue order for native attention and compact prefill/decode attention |
 
 `fuse-truncation` is off by default because `arith.trunci` keeps the low eight bits while Gemmini INT8 move-out saturates to `[-128, 127]`. INT8 input with INT32 output instead sets `fullC = true`.
 
@@ -291,6 +365,14 @@ This pass lowers Gemmini operations to intrinsics and converts remaining Affine,
 | `bank_rows` | `4096` | Scratchpad rows per bank |
 | `elem_t` | `i8` | Input and element type |
 | `acc_t` | `i32` | Accumulator type |
+| `target` | empty | Selects target-specific BF16 matmul, VPU, and profiler legalization for `1x16` or `4x8` |
+| `vpu_vlen` | 128 | Maximum VPU vector length in elements |
+| `vpu_spad_elements` | 65536 | Total vector memory capacity in FP32 elements |
+| `vpu_bank_elements` | 16384 | Vector memory bank capacity in FP32 elements |
+| `vpu_state_entries` | 2048 | Floating-point state memory entries used by attention lowering |
+| `vpu_loop_entries` | 256 | Hardware loop instruction buffer capacity |
+| `vpu_loop_depth` | 4 | Hardware loop stack depth |
+| `vpu_external_memory` | true | Use external vector memory bank addressing |
 
 The legalization pads matmul dimensions to `dim` and selects tile sizes within scratchpad and accumulator capacity.
 It reserves space for double buffering and supports output-stationary and weight-stationary dataflows where permitted.
@@ -301,6 +383,21 @@ VelaNPU reuses the shared Gemmini lowering pipeline. `--convert-linalg-to-gemmin
 
 The path requires weight-stationary dataflow, INT8 A/B/C buffers, an INT32 bias buffer, and a packed B width that expands by four to the logical C width.
 The final `LOOP_WS` payload carries `is_mpgemm` in `rs1[20]`. Code generation uses the custom `+npuext` RISC-V feature.
+
+#### Chipyard BF16 attention extension
+
+For ordinary PyTorch attention, torch-mlir recognizes SDPA or the supported
+matmul–softmax–matmul pattern as `tvela.scaled_dot_product_attention`.
+`--lower-tvela-attention` selects the fused or host-buffer form. Explicit
+matrix and vector stages can be scheduled by `--pipeline-tvela-attention`
+before bufferization. For eligible fused prefill shapes the compiler keeps a
+compact attention operation and expands the chosen schedule later.
+
+For native `MODEL=fa`, bufferization creates `tvela.attention_buffer` and
+`--convert-linalg-to-gemmini` creates `gemmini.attention` with its block and
+pipeline options. `--lower-gemmini` emits the matmul loop, VPU and profiling
+intrinsics. `npu-translate` and `npu-llc` lower them to RISC-V custom
+instructions alongside the CPU code. RISC-V GCC links the executable.
 
 #### `--lower-tvela-to-fvela-runtime`
 

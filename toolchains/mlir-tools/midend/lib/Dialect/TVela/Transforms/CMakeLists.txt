@@ -5,5 +5,7 @@ add_mlir_dialect_library(npuTVelaTransforms
   npuTVela
   MLIRBufferizationDialect
   MLIRIR
+  MLIRArithDialect
+  MLIRLinalgDialect
   MLIRMemRefDialect
   )
