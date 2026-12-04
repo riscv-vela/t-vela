@@ -1,0 +1,62 @@
+--- a/lib/Dialect/TorchConversion/Transforms/ConvertTVelaOps.cpp
++++ b/lib/Dialect/TorchConversion/Transforms/ConvertTVelaOps.cpp
+@@ -10,6 +10,7 @@
+ #include "torch-mlir/Dialect/TorchConversion/Transforms/Passes.h"
+ 
+ #include "mlir/IR/BuiltinTypes.h"
++#include "mlir/IR/BuiltinOps.h"
+ #include "mlir/IR/Dialect.h"
+ #include "mlir/Transforms/DialectConversion.h"
+ #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+@@ -25,6 +26,13 @@
+ using namespace mlir::torch;
+ 
+ namespace {
++
++// Correctness builds retain BF16 graph boundaries even when the surrounding
++// real-valued expression could be represented by one FP32 nonlinear kernel.
++static bool preserveBf16Rounding(Operation *op) {
++  auto module = op->getParentOfType<ModuleOp>();
++  return module && module->hasAttr("tvela.preserve_bf16_rounding");
++}
+ 
+ constexpr StringLiteral kTorchVFRopeOpName = "torch.tvela.vfrope_q15_chunk";
+ constexpr StringLiteral kTVelaVFRopeOpName = "tvela.vfrope_q15_chunk";
+@@ -681,12 +689,18 @@
+       while (auto cast = candidate.getDefiningOp<Torch::AtenToDtypeOp>()) {
+         if (!candidate.hasOneUse())
+           break;
++        if (auto type = dyn_cast<Torch::ValueTensorType>(candidate.getType());
++            preserveBf16Rounding(op) && type && type.getDtype().isBF16())
++          return failure();
+         casts.push_back(cast);
+         candidate = cast->getOperand(0);
+       }
+       if (!candidate.hasOneUse())
+         continue;
+       if (auto silu = candidate.getDefiningOp<Torch::AtenSiluOp>()) {
++        if (auto type = dyn_cast<Torch::ValueTensorType>(candidate.getType());
++            preserveBf16Rounding(op) && type && type.getDtype().isBF16())
++          return failure();
+         gate = silu.getSelf();
+         dead = casts;
+         dead.push_back(silu);
+@@ -726,6 +740,9 @@
+       while (auto cast = candidate.getDefiningOp<Torch::AtenToDtypeOp>()) {
+         if (!candidate.hasOneUse())
+           break;
++        if (auto type = dyn_cast<Torch::ValueTensorType>(candidate.getType());
++            preserveBf16Rounding(op) && type && type.getDtype().isBF16())
++          return failure();
+         casts.push_back(cast);
+         candidate = cast->getOperand(0);
+       }
+@@ -762,6 +779,8 @@
+         (!type.getDtype().isF32() && !type.getDtype().isBF16()) ||
+         failed(alpha) || *alpha != 1 || !direct || !rotated ||
+         !direct->hasOneUse() || !rotated->hasOneUse())
++      return failure();
++    if (preserveBf16Rounding(op) && type.getDtype().isBF16())
+       return failure();
+     Value input = direct.getSelf();
+     auto cat = rotated.getSelf().getDefiningOp<Torch::AtenCatOp>();

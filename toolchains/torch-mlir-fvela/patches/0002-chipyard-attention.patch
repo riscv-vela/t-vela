@@ -1,0 +1,1054 @@
+diff --git a/lib/Dialect/Torch/Transforms/LowerToBackendContract.cpp b/lib/Dialect/Torch/Transforms/LowerToBackendContract.cpp
+index 6a49c11..384026e 100644
+--- a/lib/Dialect/Torch/Transforms/LowerToBackendContract.cpp
++++ b/lib/Dialect/Torch/Transforms/LowerToBackendContract.cpp
+@@ -607,8 +607,7 @@ static void markDecomposedOpsAsIllegal(MLIRContext *context,
+   target.addDynamicallyLegalOp<OperatorOp>(
+       [backendLegalOpsSet](OperatorOp opOp) {
+         auto opName = cast<StringAttr>(opOp->getAttr("name")).getValue();
+-        return opName == "torch.tvela.vfrope_q15_chunk" ||
+-               opName == "torch.tvela.ternary_matmul" ||
++        return opName.starts_with("torch.tvela.") ||
+                backendLegalOpsSet.contains(opName);
+       });
+ }
+diff --git a/lib/Dialect/Torch/Transforms/ReduceOpVariants.cpp b/lib/Dialect/Torch/Transforms/ReduceOpVariants.cpp
+index b462491..1da38c4 100644
+--- a/lib/Dialect/Torch/Transforms/ReduceOpVariants.cpp
++++ b/lib/Dialect/Torch/Transforms/ReduceOpVariants.cpp
+@@ -447,8 +447,7 @@ struct ReduceOpVariantsPass
+                                           &specializedNames](Operation *op) {
+       if (isa<OperatorOp>(op)) {
+         auto operatorOp = cast<OperatorOp>(op);
+-        if (operatorOp.getName() == "torch.tvela.vfrope_q15_chunk" ||
+-            operatorOp.getName() == "torch.tvela.ternary_matmul")
++        if (operatorOp.getName().starts_with("torch.tvela."))
+           return true;
+         if (specializedNames.contains(operatorOp.getNameAttr())) {
+           return false;
+diff --git a/lib/Dialect/TorchConversion/Transforms/ConvertTVelaOps.cpp b/lib/Dialect/TorchConversion/Transforms/ConvertTVelaOps.cpp
+index 73aa8c1..1584bf5 100644
+--- a/lib/Dialect/TorchConversion/Transforms/ConvertTVelaOps.cpp
++++ b/lib/Dialect/TorchConversion/Transforms/ConvertTVelaOps.cpp
+@@ -12,9 +12,14 @@
+ #include "mlir/IR/BuiltinTypes.h"
+ #include "mlir/IR/Dialect.h"
+ #include "mlir/Transforms/DialectConversion.h"
++#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+ #include "torch-mlir/Dialect/Torch/IR/TorchDialect.h"
+ #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
+ #include "torch-mlir/Dialect/TorchConversion/Transforms/BackendTypeConversion.h"
++#include <cmath>
++#include <limits>
++#include <type_traits>
++#include "llvm/ADT/StringSwitch.h"
+ 
+ using namespace mlir;
+ using namespace mlir::torch;
+@@ -26,6 +31,10 @@ constexpr StringLiteral kTVelaVFRopeOpName = "tvela.vfrope_q15_chunk";
+ constexpr StringLiteral kTorchTernaryMatmulOpName =
+     "torch.tvela.ternary_matmul";
+ constexpr StringLiteral kTVelaTernaryMatmulOpName = "tvela.ternary_matmul";
++constexpr StringLiteral kTorchAttentionOpName = "torch.tvela.attention";
++constexpr StringLiteral kTVelaAttentionOpName = "tvela.attention";
++constexpr StringLiteral kTorchSoftmaxOpName = "torch.tvela.softmax";
++constexpr StringLiteral kTVelaSoftmaxOpName = "tvela.softmax";
+ constexpr int64_t kMaxConfigField = 0xffff;
+ 
+ class TVelaCarrierDialect final : public Dialect {
+@@ -130,6 +139,939 @@ public:
+   }
+ };
+ 
++class ConvertAttentionOp final : public OpConversionPattern<Torch::OperatorOp> {
++public:
++  using OpConversionPattern::OpConversionPattern;
++  LogicalResult
++  matchAndRewrite(Torch::OperatorOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    if (op.getName() != kTorchAttentionOpName)
++      return failure();
++    if (op.getNumOperands() != 8 || op.getNumResults() != 1)
++      return op.emitOpError("expects q, k, v, target, query_base, scale, "
++                            "profiler_flags, trace_capacity");
++    auto target = getConstantInt(op.getOperand(3));
++    auto base = getConstantInt(op.getOperand(4));
++    auto scale = op.getOperand(5).getDefiningOp<Torch::ConstantFloatOp>();
++    auto flags = getConstantInt(op.getOperand(6));
++    auto capacity = getConstantInt(op.getOperand(7));
++    if (failed(target) || failed(base) || !scale || failed(flags) ||
++        failed(capacity))
++      return op.emitOpError(
++          "requires compile-time attention and profiler configuration");
++    if (*target != 0 && *target != 1)
++      return op.emitOpError("target must be 0 (1x16) or 1 (4x8)");
++    Type result = getTypeConverter()->convertType(op.getType(0));
++    auto tensor = dyn_cast_or_null<RankedTensorType>(result);
++    if (!tensor || tensor.getRank() < 1 || !tensor.getElementType().isF32())
++      return op.emitOpError("requires a rank-2 f32 result");
++    OperationState state(op.getLoc(), kTVelaAttentionOpName);
++    state.addOperands(adaptor.getOperands().take_front(3));
++    state.addTypes(result);
++    state.addAttribute("target",
++                       rewriter.getStringAttr(*target == 0 ? "1x16" : "4x8"));
++    state.addAttribute("query_base", rewriter.getI64IntegerAttr(*base));
++    state.addAttribute(
++        "scale", rewriter.getF32FloatAttr(scale.getValue().convertToDouble()));
++    state.addAttribute("profiler_flags", rewriter.getI64IntegerAttr(*flags));
++    state.addAttribute("trace_capacity", rewriter.getI64IntegerAttr(*capacity));
++    Operation *replacement = rewriter.create(state);
++    rewriter.replaceOp(op, replacement->getResults());
++    return success();
++  }
++};
++
++class ConvertSoftmaxOp final : public OpConversionPattern<Torch::OperatorOp> {
++public:
++  using OpConversionPattern::OpConversionPattern;
++  LogicalResult
++  matchAndRewrite(Torch::OperatorOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    if (op.getName() != kTorchSoftmaxOpName)
++      return failure();
++    if (op.getNumOperands() != 1 || op.getNumResults() != 1)
++      return op.emitOpError("expects one score tensor and one result");
++    Type result = getTypeConverter()->convertType(op.getType(0));
++    auto tensor = dyn_cast_or_null<RankedTensorType>(result);
++    if (!tensor || tensor.getRank() < 1 || !tensor.getElementType().isF32() ||
++        adaptor.getOperands()[0].getType() != result)
++      return op.emitOpError("requires matching static f32 input and result");
++    OperationState state(op.getLoc(), kTVelaSoftmaxOpName);
++    state.addOperands(adaptor.getOperands());
++    state.addTypes(result);
++    Operation *replacement = rewriter.create(state);
++    rewriter.replaceOp(op, replacement->getResults());
++    return success();
++  }
++};
++
++class ConvertVpuOp final : public OpConversionPattern<Torch::OperatorOp> {
++public:
++  using OpConversionPattern::OpConversionPattern;
++  LogicalResult
++  matchAndRewrite(Torch::OperatorOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    StringRef name = op.getName();
++    unsigned tensors =
++        llvm::StringSwitch<unsigned>(name)
++            .Cases(
++                {"torch.tvela.relu", "torch.tvela.sigmoid", "torch.tvela.tanh"},
++                1)
++            .Cases({"torch.tvela.gelu", "torch.tvela.silu", "torch.tvela.neg",
++                    "torch.tvela.copy"},
++                   1)
++            .Cases({"torch.tvela.add", "torch.tvela.mul", "torch.tvela.swiglu"},
++                   2)
++            .Cases({"torch.tvela.rms_norm", "torch.tvela.final_norm"}, 2)
++            .Case("torch.tvela.batch_norm", 5)
++            .Case("torch.tvela.rope", 3)
++            .Case("torch.tvela.permute", 2)
++            .Default(0);
++    if (!tensors)
++      return failure();
++    bool norm = name.ends_with("rms_norm") || name.ends_with("final_norm") ||
++                name.ends_with("batch_norm");
++    bool rope = name.ends_with("rope");
++    if (op.getNumOperands() != tensors + unsigned(norm || rope) ||
++        op.getNumResults() != 1)
++      return op.emitOpError("invalid VPU kernel operand/result count");
++    Type result = getTypeConverter()->convertType(op.getType(0));
++    auto tensor = dyn_cast_or_null<RankedTensorType>(result);
++    if (!tensor || tensor.getRank() < 1 || !tensor.hasStaticShape() ||
++        !tensor.getElementType().isF32() ||
++        adaptor.getOperands()[0].getType() != result)
++      return op.emitOpError(
++          "requires matching static FP32 input/result tensors");
++    OperationState state(op.getLoc(), name.drop_front(6));
++    state.addOperands(adaptor.getOperands().take_front(tensors));
++    state.addTypes(result);
++    if (norm) {
++      auto epsilon =
++          op.getOperand(tensors).getDefiningOp<Torch::ConstantFloatOp>();
++      if (!epsilon || !std::isfinite(epsilon.getValue().convertToDouble()) ||
++          epsilon.getValue().convertToDouble() <= 0)
++        return op.emitOpError("requires finite positive constant epsilon");
++      state.addAttribute("epsilon", rewriter.getF32FloatAttr(
++                                        epsilon.getValue().convertToDouble()));
++    }
++    if (rope) {
++      auto interleaved =
++          op.getOperand(tensors).getDefiningOp<Torch::ConstantBoolOp>();
++      if (!interleaved)
++        return op.emitOpError("requires a constant RoPE layout");
++      state.addAttribute("interleaved",
++                         rewriter.getBoolAttr(interleaved.getValue()));
++    }
++    rewriter.replaceOp(op, rewriter.create(state)->getResults());
++    return success();
++  }
++};
++
++template <typename OpTy>
++class TorchVpuUnaryLowering : public OpRewritePattern<OpTy> {
++public:
++  using OpRewritePattern<OpTy>::OpRewritePattern;
++  LogicalResult matchAndRewrite(OpTy op,
++                                PatternRewriter &rewriter) const override {
++    auto type = dyn_cast<Torch::ValueTensorType>(op->getResult(0).getType());
++    auto input = dyn_cast<Torch::ValueTensorType>(op.getSelf().getType());
++    if (!type || !type.hasSizes() || type.getSizes().empty() ||
++        (!type.getDtype().isF32() && !type.getDtype().isBF16()) || !input ||
++        !input.hasSizes() || input.getDtype() != type.getDtype() ||
++        input.getSizes() != type.getSizes())
++      return failure();
++    if (type.getDtype().isBF16()) {
++      auto fullType = Torch::ValueTensorType::get(
++          rewriter.getContext(), type.getSizes(), rewriter.getF32Type());
++      Value dtype = rewriter.create<Torch::ConstantIntOp>(
++          op.getLoc(), rewriter.getI64IntegerAttr(6));
++      Value no = rewriter.create<Torch::ConstantBoolOp>(
++          op.getLoc(), rewriter.getBoolAttr(false));
++      Value none = rewriter.create<Torch::ConstantNoneOp>(op.getLoc());
++      OperationState extend(op.getLoc(), "torch.aten.to.dtype");
++      extend.addOperands({op.getSelf(), dtype, no, no, none});
++      extend.addTypes(fullType);
++      Value full = rewriter.create(extend)->getResult(0);
++      SmallVector<Value> operands(op->getOperands());
++      operands[0] = full;
++      OperationState compute(op.getLoc(), op->getName());
++      compute.addOperands(operands);
++      compute.addTypes(fullType);
++      compute.addAttributes(op->getAttrs());
++      Value result = rewriter.create(compute)->getResult(0);
++      dtype = rewriter.create<Torch::ConstantIntOp>(
++          op.getLoc(), rewriter.getI64IntegerAttr(15));
++      OperationState truncate(op.getLoc(), "torch.aten.to.dtype");
++      truncate.addOperands({result, dtype, no, no, none});
++      truncate.addTypes(type);
++      rewriter.replaceOp(op, rewriter.create(truncate)->getResults());
++      return success();
++    }
++    if constexpr (std::is_same_v<OpTy, Torch::AtenCloneOp>)
++      if (!isa<Torch::NoneType>(op.getMemoryFormat().getType()))
++        return failure();
++    StringRef name;
++    if constexpr (std::is_same_v<OpTy, Torch::AtenReluOp>)
++      name = "torch.tvela.relu";
++    if constexpr (std::is_same_v<OpTy, Torch::AtenSigmoidOp>)
++      name = "torch.tvela.sigmoid";
++    if constexpr (std::is_same_v<OpTy, Torch::AtenTanhOp>)
++      name = "torch.tvela.tanh";
++    if constexpr (std::is_same_v<OpTy, Torch::AtenSiluOp>)
++      name = "torch.tvela.silu";
++    if constexpr (std::is_same_v<OpTy, Torch::AtenNegOp>)
++      name = "torch.tvela.neg";
++    if constexpr (std::is_same_v<OpTy, Torch::AtenCloneOp>)
++      name = "torch.tvela.copy";
++    OperationState state(op.getLoc(), Torch::OperatorOp::getOperationName());
++    state.addOperands(op.getSelf());
++    state.addTypes(op->getResultTypes());
++    state.addAttribute("name", rewriter.getStringAttr(name));
++    rewriter.replaceOp(op, rewriter.create(state)->getResults());
++    return success();
++  }
++};
++
++template <typename OpTy>
++class TorchVpuBinaryLowering : public OpRewritePattern<OpTy> {
++public:
++  using OpRewritePattern<OpTy>::OpRewritePattern;
++  LogicalResult matchAndRewrite(OpTy op,
++                                PatternRewriter &rewriter) const override {
++    auto lhs = dyn_cast<Torch::ValueTensorType>(op.getSelf().getType());
++    auto rhs = dyn_cast<Torch::ValueTensorType>(op.getOther().getType());
++    if (!lhs || !rhs || !lhs.hasSizes() || !rhs.hasSizes() ||
++        lhs.getSizes() != rhs.getSizes() || lhs.getSizes().empty() ||
++        (!lhs.getDtype().isF32() && !lhs.getDtype().isBF16()) ||
++        rhs.getDtype() != lhs.getDtype())
++      return failure();
++    if constexpr (std::is_same_v<OpTy, Torch::AtenAddTensorOp>) {
++      auto alpha = op.getAlpha().template getDefiningOp<Torch::ConstantIntOp>();
++      auto alphaFloat =
++          op.getAlpha().template getDefiningOp<Torch::ConstantFloatOp>();
++      if (!(alpha && alpha.getValue() == 1) &&
++          !(alphaFloat && alphaFloat.getValue().convertToDouble() == 1.0))
++        return failure();
++    }
++    if (lhs.getDtype().isBF16()) {
++      auto fullType = Torch::ValueTensorType::get(
++          rewriter.getContext(), lhs.getSizes(), rewriter.getF32Type());
++      Value dtype = rewriter.create<Torch::ConstantIntOp>(
++          op.getLoc(), rewriter.getI64IntegerAttr(6));
++      Value no = rewriter.create<Torch::ConstantBoolOp>(
++          op.getLoc(), rewriter.getBoolAttr(false));
++      Value none = rewriter.create<Torch::ConstantNoneOp>(op.getLoc());
++      SmallVector<Value> operands(op->getOperands());
++      for (unsigned i = 0; i < 2; ++i) {
++        OperationState extend(op.getLoc(), "torch.aten.to.dtype");
++        extend.addOperands({operands[i], dtype, no, no, none});
++        extend.addTypes(fullType);
++        operands[i] = rewriter.create(extend)->getResult(0);
++      }
++      OperationState compute(op.getLoc(), op->getName());
++      compute.addOperands(operands);
++      compute.addTypes(fullType);
++      compute.addAttributes(op->getAttrs());
++      Value result = rewriter.create(compute)->getResult(0);
++      dtype = rewriter.create<Torch::ConstantIntOp>(
++          op.getLoc(), rewriter.getI64IntegerAttr(15));
++      OperationState truncate(op.getLoc(), "torch.aten.to.dtype");
++      truncate.addOperands({result, dtype, no, no, none});
++      truncate.addTypes(op->getResultTypes());
++      rewriter.replaceOp(op, rewriter.create(truncate)->getResults());
++      return success();
++    }
++    OperationState state(op.getLoc(), Torch::OperatorOp::getOperationName());
++    state.addOperands({op.getSelf(), op.getOther()});
++    state.addTypes(op->getResultTypes());
++    state.addAttribute("name", rewriter.getStringAttr(
++                                   std::is_same_v<OpTy, Torch::AtenAddTensorOp>
++                                       ? "torch.tvela.add"
++                                       : "torch.tvela.mul"));
++    rewriter.replaceOp(op, rewriter.create(state)->getResults());
++    return success();
++  }
++};
++
++// An RMSNorm whose weight operand is only the decomposition's identity
++// weight. The marker survives the greedy driver folding `aten.ones` into a
++// literal; a splat 1.0 literal is the same identity weight.
++constexpr llvm::StringLiteral kUnitWeightAttr = "tvela.unit_weight";
++
++static bool hasUnitNormWeight(Operation *norm) {
++  if (norm->hasAttr(kUnitWeightAttr) ||
++      norm->getOperand(1).getDefiningOp<Torch::AtenOnesOp>())
++    return true;
++  auto literal = norm->getOperand(1).getDefiningOp<Torch::ValueTensorLiteralOp>();
++  auto dense = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
++                       : DenseFPElementsAttr();
++  return dense && dense.isSplat() &&
++         dense.getSplatValue<APFloat>().isExactlyValue(1.0);
++}
++
++class TorchRmsNormLowering : public OpRewritePattern<Torch::AtenRmsNormOp> {
++public:
++  using OpRewritePattern::OpRewritePattern;
++  LogicalResult matchAndRewrite(Torch::AtenRmsNormOp op,
++                                PatternRewriter &rewriter) const override {
++    auto input = dyn_cast<Torch::ValueTensorType>(op.getInput().getType());
++    auto weight = dyn_cast<Torch::ValueTensorType>(op.getWeight().getType());
++    auto output = dyn_cast<Torch::ValueTensorType>(op.getType());
++    auto shape =
++        op.getNormalizedShape().getDefiningOp<Torch::PrimListConstructOp>();
++    bool noWeight = isa<Torch::NoneType>(op.getWeight().getType());
++    if (!input || !input.hasSizes() || input.getSizes().empty() ||
++        (!input.getDtype().isF32() && !input.getDtype().isBF16()) || !output ||
++        !output.hasSizes() || output.getSizes() != input.getSizes() ||
++        (!output.getDtype().isF32() && !output.getDtype().isBF16()) || !shape ||
++        shape.getNumOperands() != 1)
++      return failure();
++    auto width = getConstantInt(shape.getOperand(0));
++    if (failed(width) || *width <= 0 || *width != input.getSizes().back() ||
++        (!noWeight && (!weight || !weight.hasSizes() ||
++                      weight.getSizes() != ArrayRef<int64_t>{*width} ||
++                      (!weight.getDtype().isF32() && !weight.getDtype().isBF16()))))
++      return failure();
++    Value epsilon = op.getEps();
++    if (!isa<Torch::NoneType>(epsilon.getType()) &&
++        !epsilon.getDefiningOp<Torch::ConstantFloatOp>())
++      return failure();
++    if (isa<Torch::NoneType>(epsilon.getType()))
++      epsilon = rewriter.create<Torch::ConstantFloatOp>(
++          op.getLoc(), rewriter.getF64FloatAttr(
++              input.getDtype().isBF16() ? 0.0078125
++                                       : std::numeric_limits<float>::epsilon()));
++    Value dtype = rewriter.create<Torch::ConstantIntOp>(
++        op.getLoc(), rewriter.getI64IntegerAttr(6));
++    Value no = rewriter.create<Torch::ConstantBoolOp>(
++        op.getLoc(), rewriter.getBoolAttr(false));
++    Value none = rewriter.create<Torch::ConstantNoneOp>(op.getLoc());
++    Value x = op.getInput(), w = op.getWeight();
++    auto fullType = Torch::ValueTensorType::get(
++        op.getContext(), input.getSizes(), rewriter.getF32Type());
++    if (input.getDtype().isBF16()) {
++      OperationState extend(op.getLoc(), "torch.aten.to.dtype");
++      extend.addOperands({x, dtype, no, no, none});
++      extend.addTypes(fullType);
++      x = rewriter.create(extend)->getResult(0);
++    }
++    auto weightType = Torch::ValueTensorType::get(
++        op.getContext(), ArrayRef<int64_t>{*width}, rewriter.getF32Type());
++    if (noWeight)
++      w = rewriter.create<Torch::AtenOnesOp>(
++          op.getLoc(), weightType, op.getNormalizedShape(), dtype, none, none, none);
++    else if (weight.getDtype().isBF16()) {
++      OperationState extend(op.getLoc(), "torch.aten.to.dtype");
++      extend.addOperands({w, dtype, no, no, none});
++      extend.addTypes(weightType);
++      w = rewriter.create(extend)->getResult(0);
++    }
++    OperationState state(op.getLoc(), Torch::OperatorOp::getOperationName());
++    state.addOperands({x, w, epsilon});
++    state.addTypes(fullType);
++    state.addAttribute("name", rewriter.getStringAttr("torch.tvela.rms_norm"));
++    if (noWeight)
++      state.addAttribute(kUnitWeightAttr, rewriter.getUnitAttr());
++    Value result = rewriter.create(state)->getResult(0);
++    if (output.getDtype().isBF16()) {
++      dtype = rewriter.create<Torch::ConstantIntOp>(
++          op.getLoc(), rewriter.getI64IntegerAttr(15));
++      OperationState truncate(op.getLoc(), "torch.aten.to.dtype");
++      truncate.addOperands({result, dtype, no, no, none});
++      truncate.addTypes(output);
++      result = rewriter.create(truncate)->getResult(0);
++    }
++    rewriter.replaceOp(op, result);
++    return success();
++  }
++};
++
++class TorchBatchNormLowering : public OpRewritePattern<Torch::AtenBatchNormOp> {
++public:
++  using OpRewritePattern::OpRewritePattern;
++  LogicalResult matchAndRewrite(Torch::AtenBatchNormOp op,
++                                PatternRewriter &rewriter) const override {
++    auto input = dyn_cast<Torch::ValueTensorType>(op.getInput().getType());
++    auto training = op.getTraining().getDefiningOp<Torch::ConstantBoolOp>();
++    if (!input || !input.hasSizes() || input.getSizes().size() < 2 ||
++        !input.getDtype().isF32() || !training || training.getValue() ||
++        !op.getEps().getDefiningOp<Torch::ConstantFloatOp>())
++      return failure();
++    SmallVector<Value> operands{op.getInput(),      op.getRunningMean(),
++                                op.getRunningVar(), op.getWeight(),
++                                op.getBias(),       op.getEps()};
++    for (Value value : ArrayRef<Value>(operands).slice(1, 4)) {
++      auto parameter = dyn_cast<Torch::ValueTensorType>(value.getType());
++      if (!parameter || !parameter.hasSizes() ||
++          parameter.getSizes().size() != 1 ||
++          parameter.getSizes()[0] != input.getSizes()[1] ||
++          !parameter.getDtype().isF32())
++        return failure();
++    }
++    OperationState state(op.getLoc(), Torch::OperatorOp::getOperationName());
++    state.addOperands(operands);
++    state.addTypes(op->getResultTypes());
++    state.addAttribute("name",
++                       rewriter.getStringAttr("torch.tvela.batch_norm"));
++    rewriter.replaceOp(op, rewriter.create(state)->getResults());
++    return success();
++  }
++};
++
++class TorchRmsNormDecompositionLowering
++    : public OpRewritePattern<Torch::AtenMulTensorOp> {
++public:
++  TorchRmsNormDecompositionLowering(MLIRContext *context)
++      : OpRewritePattern(context, 2) {}
++  LogicalResult matchAndRewrite(Torch::AtenMulTensorOp op,
++                                PatternRewriter &rewriter) const override {
++    Value input = op.getSelf();
++    auto reciprocal = op.getOther().getDefiningOp<Torch::AtenRsqrtOp>();
++    auto type = dyn_cast<Torch::ValueTensorType>(input.getType());
++    if (!reciprocal || !type || !type.hasSizes() || type.getSizes().empty() ||
++        op.getType() != type || !type.getDtype().isF32() ||
++        type.getSizes().back() <= 0)
++      return failure();
++    auto add = reciprocal->getOperand(0).getDefiningOp<Torch::AtenAddScalarOp>();
++    if (!add)
++      return failure();
++    auto epsilon = add->getOperand(1).getDefiningOp<Torch::ConstantFloatOp>();
++    auto alpha = add->getOperand(2).getDefiningOp<Torch::ConstantIntOp>();
++    auto divide = add->getOperand(0).getDefiningOp<Torch::AtenDivScalarOp>();
++    if (!epsilon || !std::isfinite(epsilon.getValue().convertToDouble()) ||
++        epsilon.getValue().convertToDouble() <= 0 || !alpha ||
++        alpha.getValue() != 1 || !divide)
++      return failure();
++    auto divisor = divide->getOperand(1).getDefiningOp<Torch::ConstantIntOp>();
++    auto sum = divide->getOperand(0).getDefiningOp<Torch::AtenSumDimIntListOp>();
++    if (!divisor || divisor.getValue() != type.getSizes().back() || !sum)
++      return failure();
++    auto axes = sum->getOperand(1).getDefiningOp<Torch::PrimListConstructOp>();
++    auto keep = sum->getOperand(2).getDefiningOp<Torch::ConstantBoolOp>();
++    auto power = sum->getOperand(0).getDefiningOp<Torch::AtenPowTensorScalarOp>();
++    if (!axes || axes.getNumOperands() != 1 || !keep || !keep.getValue() ||
++        !power || power->getOperand(0) != input)
++      return failure();
++    auto axis = axes->getOperand(0).getDefiningOp<Torch::ConstantIntOp>();
++    auto exponent = power->getOperand(1).getDefiningOp<Torch::ConstantIntOp>();
++    if (!axis || (axis.getValue() != -1 &&
++                  axis.getValue() != int64_t(type.getSizes().size()) - 1) ||
++        !exponent || exponent.getValue() != 2)
++      return failure();
++    // The learned weight multiplication and any BF16 rounding stay in the
++    // original graph. This pattern replaces only the FP32 normalization.
++    auto weightType = Torch::ValueTensorType::get(
++        op.getContext(), ArrayRef<int64_t>{type.getSizes().back()},
++        rewriter.getF32Type());
++    Value dimension = rewriter.create<Torch::ConstantIntOp>(
++        op.getLoc(), rewriter.getI64IntegerAttr(type.getSizes().back()));
++    Value shape = rewriter.create<Torch::PrimListConstructOp>(
++        op.getLoc(), Torch::ListType::get(Torch::IntType::get(op.getContext())),
++        ValueRange{dimension});
++    Value dtype = rewriter.create<Torch::ConstantIntOp>(
++        op.getLoc(), rewriter.getI64IntegerAttr(6));
++    Value none = rewriter.create<Torch::ConstantNoneOp>(op.getLoc());
++    Value weight = rewriter.create<Torch::AtenOnesOp>(
++        op.getLoc(), weightType, shape, dtype, none, none, none);
++    OperationState state(op.getLoc(), Torch::OperatorOp::getOperationName());
++    state.addOperands({input, weight, add->getOperand(1)});
++    state.addTypes(op.getType());
++    state.addAttribute("name", rewriter.getStringAttr("torch.tvela.rms_norm"));
++    state.addAttribute(kUnitWeightAttr, rewriter.getUnitAttr());
++    rewriter.replaceOp(op, rewriter.create(state)->getResults());
++    return success();
++  }
++};
++
++// Common fusion legality and replacement for semantic graph patterns. Rules
++// describe the mathematics; this base checks private intermediates, static
++// types and the FP32-compute/final-BF16-output policy in one place.
++template <typename OpTy>
++class TorchFusionLowering : public OpRewritePattern<OpTy> {
++public:
++  using OpRewritePattern<OpTy>::OpRewritePattern;
++protected:
++  LogicalResult replaceFusion(OpTy op, PatternRewriter &rewriter,
++                              StringRef name, ValueRange inputs,
++                              ArrayRef<Operation *> intermediates,
++                              bool fp32 = true,
++                              ArrayRef<Attribute> constants = {}) const {
++    auto output = dyn_cast<Torch::ValueTensorType>(op->getResult(0).getType());
++    if (!output || !output.hasSizes() || output.getSizes().empty() ||
++        (!output.getDtype().isF32() && !output.getDtype().isBF16()))
++      return failure();
++    llvm::SmallPtrSet<Operation *, 16> matched;
++    for (Operation *node : intermediates)
++      if (node) {
++        if (node->getBlock() != op->getBlock())
++          return failure();
++        matched.insert(node);
++      }
++    for (Operation *node : matched)
++      for (Operation *user : node->getUsers())
++        if (user != op.getOperation() && !matched.contains(user))
++          return rewriter.notifyMatchFailure(op, "fusion intermediate has an external reader");
++    for (Value value : inputs)
++      if (auto type = dyn_cast<Torch::ValueTensorType>(value.getType()))
++        if (!type.hasSizes() ||
++            (!type.getDtype().isF32() && !type.getDtype().isBF16()) ||
++            llvm::any_of(type.getSizes(), [](int64_t n) { return n <= 0; }))
++          return failure();
++    SmallVector<Value> operands(inputs);
++    Value no, none, dtype;
++    if (fp32) {
++      no = rewriter.template create<Torch::ConstantBoolOp>(op.getLoc(), false);
++      none = rewriter.template create<Torch::ConstantNoneOp>(op.getLoc());
++      dtype = rewriter.template create<Torch::ConstantIntOp>(op.getLoc(), 6);
++      for (Value &value : operands)
++        if (auto type = dyn_cast<Torch::ValueTensorType>(value.getType()))
++          if (type.getDtype().isBF16()) {
++            OperationState extend(op.getLoc(), "torch.aten.to.dtype");
++            extend.addOperands({value, dtype, no, no, none});
++            extend.addTypes(Torch::ValueTensorType::get(
++                op.getContext(), type.getSizes(), rewriter.getF32Type()));
++            value = rewriter.create(extend)->getResult(0);
++          }
++    }
++    for (Attribute parameter : constants)
++      operands.push_back(rewriter.template create<Torch::ConstantBoolOp>(
++          op.getLoc(), cast<BoolAttr>(parameter)));
++    OperationState state(op.getLoc(), Torch::OperatorOp::getOperationName());
++    state.addOperands(operands);
++    state.addTypes(fp32 ? Torch::ValueTensorType::get(
++                             op.getContext(), output.getSizes(), rewriter.getF32Type())
++                       : output);
++    state.addAttribute("name", rewriter.getStringAttr(name));
++    Value result = rewriter.create(state)->getResult(0);
++    if (fp32 && output.getDtype().isBF16()) {
++      dtype = rewriter.template create<Torch::ConstantIntOp>(op.getLoc(), 15);
++      OperationState truncate(op.getLoc(), "torch.aten.to.dtype");
++      truncate.addOperands({result, dtype, no, no, none});
++      truncate.addTypes(output);
++      result = rewriter.create(truncate)->getResult(0);
++    }
++    SmallVector<Operation *> dead(matched.begin(), matched.end());
++    llvm::sort(dead, [](Operation *a, Operation *b) {
++      return b->isBeforeInBlock(a);
++    });
++    rewriter.replaceOp(op, result);
++    for (Operation *node : dead)
++      if (node->use_empty())
++        rewriter.eraseOp(node);
++    return success();
++  }
++};
++
++// Fuse nonlinear expressions before the generic unary/binary recognizers.
++// The fused kernel computes in FP32; only its final result is rounded to BF16.
++class TorchSwigluLowering : public TorchFusionLowering<Torch::AtenMulTensorOp> {
++public:
++  using TorchFusionLowering::TorchFusionLowering;
++  LogicalResult matchAndRewrite(Torch::AtenMulTensorOp op,
++                                PatternRewriter &rewriter) const override {
++    auto output = dyn_cast<Torch::ValueTensorType>(op.getType());
++    if (!output || !output.hasSizes() || output.getSizes().empty() ||
++        (!output.getDtype().isF32() && !output.getDtype().isBF16()))
++      return failure();
++    Value gate, up;
++    SmallVector<Operation *> dead;
++    for (unsigned side = 0; side < 2 && !gate; ++side) {
++      Value candidate = op->getOperand(side);
++      SmallVector<Operation *> casts;
++      while (auto cast = candidate.getDefiningOp<Torch::AtenToDtypeOp>()) {
++        if (!candidate.hasOneUse())
++          break;
++        casts.push_back(cast);
++        candidate = cast->getOperand(0);
++      }
++      if (!candidate.hasOneUse())
++        continue;
++      if (auto silu = candidate.getDefiningOp<Torch::AtenSiluOp>()) {
++        gate = silu.getSelf();
++        dead = casts;
++        dead.push_back(silu);
++      }
++      if (gate)
++        up = op->getOperand(1 - side);
++    }
++    if (!gate)
++      return failure();
++    SmallVector<Value> operands{gate, up};
++    for (Value &value : operands) {
++      auto type = dyn_cast<Torch::ValueTensorType>(value.getType());
++      if (!type || !type.hasSizes() || type.getSizes() != output.getSizes() ||
++          (!type.getDtype().isF32() && !type.getDtype().isBF16()))
++        return failure();
++    }
++    return replaceFusion(op, rewriter, "torch.tvela.swiglu", operands, dead);
++  }
++};
++
++class TorchWeightedRmsNormLowering
++    : public TorchFusionLowering<Torch::AtenMulTensorOp> {
++public:
++  using TorchFusionLowering::TorchFusionLowering;
++  LogicalResult matchAndRewrite(Torch::AtenMulTensorOp op,
++                                PatternRewriter &rewriter) const override {
++    auto output = dyn_cast<Torch::ValueTensorType>(op.getType());
++    if (!output || !output.hasSizes() || output.getSizes().empty() ||
++        (!output.getDtype().isF32() && !output.getDtype().isBF16()))
++      return failure();
++    Torch::OperatorOp norm;
++    Value weight;
++    SmallVector<Operation *> dead;
++    for (unsigned side = 0; side < 2 && !norm; ++side) {
++      Value candidate = op->getOperand(side);
++      SmallVector<Operation *> casts;
++      while (auto cast = candidate.getDefiningOp<Torch::AtenToDtypeOp>()) {
++        if (!candidate.hasOneUse())
++          break;
++        casts.push_back(cast);
++        candidate = cast->getOperand(0);
++      }
++      auto producer = candidate.getDefiningOp<Torch::OperatorOp>();
++      if (!producer || producer.getName() != "torch.tvela.rms_norm" ||
++          !candidate.hasOneUse() || !hasUnitNormWeight(producer))
++        continue;
++      norm = producer;
++      weight = op->getOperand(1 - side);
++      dead = casts;
++      dead.push_back(norm);
++    }
++    auto type = weight ? dyn_cast<Torch::ValueTensorType>(weight.getType())
++                       : Torch::ValueTensorType();
++    if (!norm || !type || !type.hasSizes() ||
++        type.getSizes() != ArrayRef<int64_t>{output.getSizes().back()} ||
++        (!type.getDtype().isF32() && !type.getDtype().isBF16()))
++      return failure();
++    SmallVector<Value> operands{norm->getOperand(0), weight, norm->getOperand(2)};
++    return replaceFusion(op, rewriter, "torch.tvela.rms_norm", operands, dead);
++  }
++};
++
++class TorchRopeLowering : public TorchFusionLowering<Torch::AtenAddTensorOp> {
++public:
++  using TorchFusionLowering::TorchFusionLowering;
++  LogicalResult matchAndRewrite(Torch::AtenAddTensorOp op,
++                                PatternRewriter &rewriter) const override {
++    auto type = dyn_cast<Torch::ValueTensorType>(op.getType());
++    auto alpha = getConstantInt(op.getAlpha());
++    auto direct = op.getSelf().getDefiningOp<Torch::AtenMulTensorOp>();
++    auto rotated = op.getOther().getDefiningOp<Torch::AtenMulTensorOp>();
++    if (!type || !type.hasSizes() || type.getSizes().empty() ||
++        (!type.getDtype().isF32() && !type.getDtype().isBF16()) ||
++        failed(alpha) || *alpha != 1 || !direct || !rotated ||
++        !direct->hasOneUse() || !rotated->hasOneUse())
++      return failure();
++    Value input = direct.getSelf();
++    auto cat = rotated.getSelf().getDefiningOp<Torch::AtenCatOp>();
++    auto parts = cat ? cat.getTensors().getDefiningOp<Torch::PrimListConstructOp>()
++                     : Torch::PrimListConstructOp();
++    if (!parts || parts.getNumOperands() != 2)
++      return failure();
++    auto axis = getConstantInt(cat.getDim());
++    if (failed(axis) || (*axis != -1 && *axis != int64_t(type.getSizes().size()) - 1))
++      return failure();
++    auto neg = parts.getOperand(0).getDefiningOp<Torch::AtenNegOp>();
++    auto upper = neg ? neg.getSelf().getDefiningOp<Torch::AtenSliceTensorOp>()
++                     : Torch::AtenSliceTensorOp();
++    auto lower = parts.getOperand(1).getDefiningOp<Torch::AtenSliceTensorOp>();
++    int64_t width = type.getSizes().back(), rank = type.getSizes().size();
++    if (!upper || !lower || width <= 0 || width % 2 ||
++        upper.getSelf() != input || lower.getSelf() != input)
++      return failure();
++    SmallVector<Torch::AtenSliceTensorOp> slices{lower, upper};
++    for (auto item : llvm::enumerate(slices)) {
++      auto slice = item.value();
++      auto dim = getConstantInt(slice.getDim());
++      auto start = getConstantInt(slice.getStart());
++      auto end = getConstantInt(slice.getEnd());
++      auto step = getConstantInt(slice.getStep());
++      if (failed(dim) || (*dim != rank - 1 && *dim != -1) ||
++          failed(start) || *start != (item.index() ? width / 2 : 0) ||
++          failed(end) || (item.index() ? *end < width : *end != width / 2) ||
++          failed(step) || *step != 1)
++        return failure();
++    }
++    SmallVector<Value> operands{input, direct.getOther(), rotated.getOther()};
++    for (Value value : operands) {
++      auto operand = dyn_cast<Torch::ValueTensorType>(value.getType());
++      if (!operand || !operand.hasSizes() || operand.getSizes().size() != rank ||
++          operand.getDtype() != type.getDtype() || operand.getSizes().back() != width)
++        return failure();
++      for (int64_t i = 0; i < rank - 1; ++i)
++        if (operand.getSizes()[i] != 1 && operand.getSizes()[i] != type.getSizes()[i])
++          return failure();
++    }
++    SmallVector<Operation *> dead{direct, rotated, cat, parts, neg, upper, lower};
++    return replaceFusion(op, rewriter, "torch.tvela.rope", operands, dead,
++                         true, {rewriter.getBoolAttr(false)});
++  }
++};
++
++static std::optional<int64_t> rangeStart(Torch::AtenArangeStartStepOp range,
++                                         int64_t count) {
++  auto start = getConstantInt(range.getStart());
++  auto end = getConstantInt(range.getEnd());
++  auto step = getConstantInt(range.getStep());
++  if (failed(start) || failed(end) || failed(step) || *step != 1 ||
++      *end - *start != count)
++    return std::nullopt;
++  return *start;
++}
++
++// Decode SDPA: one query token per head (q [1,H,1,D]) over [1,Hkv,S,D]
++// caches with the boolean mask key <= position (or key < length) over
++// arange(S), broadcast as [1,1,1,S]. Becomes torch.tvela.decode_attention
++// with length = position + 1; other explicit masks remain unsupported.
++static Value decodeAttentionLength(PatternRewriter &rewriter, Location loc,
++                                   Value mask, int64_t capacity) {
++  while (Operation *view = mask.getDefiningOp()) {
++    if (!isa<Torch::AtenViewOp, Torch::AtenUnsqueezeOp,
++             Torch::AtenReshapeOp>(view))
++      break;
++    mask = view->getOperand(0);
++  }
++  auto bound = [&](Value range, Value limit) -> Value {
++    auto arange = range.getDefiningOp<Torch::AtenArangeStartStepOp>();
++    auto limitType = dyn_cast<Torch::ValueTensorType>(limit.getType());
++    if (!arange || rangeStart(arange, capacity) != std::optional<int64_t>(0) ||
++        !limitType || !limitType.hasSizes() ||
++        limitType.getSizes() != ArrayRef<int64_t>{1} ||
++        !limitType.getDtype().isSignedInteger(64))
++      return Value();
++    return limit;
++  };
++  if (auto le = mask.getDefiningOp<Torch::AtenLeTensorOp>()) {
++    Value position = bound(le.getSelf(), le.getOther());
++    if (!position)
++      return Value();
++    Value one = rewriter.create<Torch::ConstantIntOp>(
++        loc, rewriter.getI64IntegerAttr(1));
++    return rewriter.create<Torch::AtenAddScalarOp>(loc, position.getType(),
++                                                   position, one, one);
++  }
++  if (auto lt = mask.getDefiningOp<Torch::AtenLtTensorOp>())
++    return bound(lt.getSelf(), lt.getOther());
++  return Value();
++}
++
++class TorchScaledDotProductAttentionLowering
++    : public OpRewritePattern<Torch::AtenScaledDotProductAttentionOp> {
++public:
++  TorchScaledDotProductAttentionLowering(MLIRContext *context)
++      : OpRewritePattern(context, 2) {}
++  LogicalResult matchAndRewrite(Torch::AtenScaledDotProductAttentionOp op,
++                                PatternRewriter &rewriter) const override {
++    auto q = dyn_cast<Torch::ValueTensorType>(op.getQuery().getType());
++    auto dropout = op.getDropoutP().getDefiningOp<Torch::ConstantFloatOp>();
++    auto causal = op.getIsCausal().getDefiningOp<Torch::ConstantBoolOp>();
++    auto gqa = op.getEnableGqa().getDefiningOp<Torch::ConstantBoolOp>();
++    auto k = dyn_cast<Torch::ValueTensorType>(op.getKey().getType());
++    if (q && k && q.hasSizes() && k.hasSizes() && q.getSizes().size() == 4 &&
++        k.getSizes().size() == 4 && q.getSizes()[0] == 1 &&
++        q.getSizes()[2] == 1 && q.getDtype().isBF16() &&
++        !isa<Torch::NoneType>(op.getAttnMask().getType()) && dropout &&
++        dropout.getValue().convertToDouble() == 0 && causal &&
++        !causal.getValue() && gqa) {
++      if (Value length = decodeAttentionLength(rewriter, op.getLoc(),
++                                               op.getAttnMask(),
++                                               k.getSizes()[2])) {
++        Value scale = op.getScale();
++        if (isa<Torch::NoneType>(scale.getType()))
++          scale = rewriter.create<Torch::ConstantFloatOp>(
++              op.getLoc(),
++              rewriter.getF64FloatAttr(1.0 / std::sqrt(q.getSizes().back())));
++        OperationState state(op.getLoc(), Torch::OperatorOp::getOperationName());
++        state.addOperands(
++            {op.getQuery(), op.getKey(), op.getValue(), length, scale});
++        state.addTypes(op.getType());
++        state.addAttribute("name", rewriter.getStringAttr(
++                                       "torch.tvela.decode_attention"));
++        rewriter.replaceOp(op, rewriter.create(state)->getResults());
++        return success();
++      }
++    }
++    if (!q || !q.hasSizes() || q.getSizes().size() < 2 ||
++        (!q.getDtype().isBF16() && !q.getDtype().isF32()) ||
++        !isa<Torch::NoneType>(op.getAttnMask().getType()) || !dropout ||
++        dropout.getValue().convertToDouble() != 0 || !causal || !gqa)
++      return op.emitOpError("NPU attention requires static BF16/FP32 Q/K/V, no "
++                            "explicit mask, dropout=0 and constant enable_gqa");
++    Value scale = op.getScale();
++    if (isa<Torch::NoneType>(scale.getType()))
++      scale = rewriter.create<Torch::ConstantFloatOp>(
++          op.getLoc(),
++          rewriter.getF64FloatAttr(1.0 / std::sqrt(q.getSizes().back())));
++    OperationState state(op.getLoc(), Torch::OperatorOp::getOperationName());
++    state.addOperands(
++        {op.getQuery(), op.getKey(), op.getValue(), scale, op.getIsCausal(),
++         op.getEnableGqa()});
++    state.addTypes(op.getType());
++    state.addAttribute("name", rewriter.getStringAttr(
++                                   "torch.tvela.scaled_dot_product_attention"));
++    rewriter.replaceOp(op, rewriter.create(state)->getResults());
++    return success();
++  }
++};
++
++template <typename MatmulOp>
++class TorchMatmulAttentionLowering : public TorchFusionLowering<MatmulOp> {
++public:
++  TorchMatmulAttentionLowering(MLIRContext *context)
++      : TorchFusionLowering<MatmulOp>(context, 2) {}
++  LogicalResult matchAndRewrite(MatmulOp pv,
++                                PatternRewriter &rewriter) const override {
++    Operation *softmax = pv->getOperand(0).getDefiningOp();
++    if (!softmax ||
++        (softmax->getName().getStringRef() != "torch.aten.softmax.int" &&
++         softmax->getName().getStringRef() != "torch.aten._softmax"))
++      return failure();
++    auto probabilities =
++        dyn_cast<Torch::ValueTensorType>(softmax->getResult(0).getType());
++    auto axis = getConstantInt(softmax->getOperand(1));
++    if (!probabilities || !probabilities.hasSizes() ||
++        (!probabilities.getDtype().isF32() &&
++         !probabilities.getDtype().isBF16()) ||
++        failed(axis) ||
++        (*axis != -1 &&
++         *axis != int64_t(probabilities.getSizes().size()) - 1) ||
++        !softmax->getResult(0).hasOneUse())
++      return failure();
++    Value scores = softmax->getOperand(0), scale;
++    if (auto multiply = scores.getDefiningOp<Torch::AtenMulScalarOp>()) {
++      scale = multiply.getOther();
++      if (!scale.getDefiningOp<Torch::ConstantFloatOp>() || !scores.hasOneUse())
++        return failure();
++      scores = multiply.getSelf();
++    }
++    Operation *qk = scores.getDefiningOp();
++    if (!qk ||
++        !isa<Torch::AtenMatmulOp, Torch::AtenMmOp, Torch::AtenBmmOp>(qk) ||
++        !scores.hasOneUse())
++      return failure();
++    auto transpose =
++        qk->getOperand(1).getDefiningOp<Torch::AtenTransposeIntOp>();
++    if (!transpose)
++      return failure();
++    auto a = getConstantInt(transpose.getDim0()),
++         b = getConstantInt(transpose.getDim1());
++    auto keyType = cast<Torch::ValueTensorType>(transpose.getSelf().getType());
++    int64_t rank = keyType.getSizes().size();
++    if (failed(a) || failed(b) ||
++        !((*a == -1 || *a == rank - 1) && (*b == -2 || *b == rank - 2)) &&
++            !((*b == -1 || *b == rank - 1) && (*a == -2 || *a == rank - 2)))
++      return failure();
++    SmallVector<Value> qkv{qk->getOperand(0), transpose.getSelf(),
++                           pv->getOperand(1)};
++    for (Value &value : qkv) {
++      if (auto cast = value.getDefiningOp<Torch::AtenToDtypeOp>()) {
++        auto original =
++            dyn_cast<Torch::ValueTensorType>(cast.getSelf().getType());
++        if (original && original.getDtype().isBF16())
++          value = cast.getSelf();
++      }
++      auto type = dyn_cast<Torch::ValueTensorType>(value.getType());
++      if (!type || !type.hasSizes() ||
++          (!type.getDtype().isBF16() && !type.getDtype().isF32()))
++        return failure();
++    }
++    if (!scale)
++      scale = rewriter.create<Torch::ConstantFloatOp>(
++          pv.getLoc(), rewriter.getF64FloatAttr(1.0));
++    Value causal = rewriter.create<Torch::ConstantBoolOp>(
++        pv.getLoc(), rewriter.getBoolAttr(false));
++    SmallVector<Value> operands(qkv);
++    operands.append({scale, causal});
++    Operation *scaled = softmax->getOperand(0).getDefiningOp();
++    SmallVector<Operation *> dead{softmax, scaled, qk, transpose};
++    return this->replaceFusion(pv, rewriter,
++        "torch.tvela.scaled_dot_product_attention", operands, dead, false);
++  }
++};
++
++template <typename OpTy>
++class TorchSoftmaxLowering : public OpRewritePattern<OpTy> {
++public:
++  using OpRewritePattern<OpTy>::OpRewritePattern;
++  LogicalResult matchAndRewrite(OpTy op,
++                                PatternRewriter &rewriter) const override {
++    auto type = dyn_cast<Torch::ValueTensorType>(op.getType());
++    auto input = dyn_cast<Torch::ValueTensorType>(op.getSelf().getType());
++    auto axis = getConstantInt(op.getDim());
++    if (!type || !type.hasSizes() || type.getSizes().empty() ||
++        !type.getDtype().isF32() || !input || !input.hasSizes() ||
++        !input.getDtype().isF32() || input.getSizes() != type.getSizes() || failed(axis) ||
++        (*axis != -1 && *axis != int64_t(type.getSizes().size()) - 1))
++      return failure();
++    if constexpr (std::is_same_v<OpTy, Torch::Aten_SoftmaxOp>) {
++      auto promotion =
++          op.getHalfToFloat().template getDefiningOp<Torch::ConstantBoolOp>();
++      if (!promotion || promotion.getValue())
++        return failure();
++    }
++    OperationState state(op.getLoc(), Torch::OperatorOp::getOperationName());
++    state.addOperands(op.getSelf());
++    state.addTypes(op.getType());
++    state.addAttribute("name", rewriter.getStringAttr(kTorchSoftmaxOpName));
++    rewriter.replaceOp(op, rewriter.create(state)->getResults());
++    return success();
++  }
++};
++
++class ConvertScaledDotProductAttentionOp
++    : public OpConversionPattern<Torch::OperatorOp> {
++public:
++  using OpConversionPattern::OpConversionPattern;
++  LogicalResult
++  matchAndRewrite(Torch::OperatorOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    if (op.getName() != "torch.tvela.scaled_dot_product_attention")
++      return failure();
++    auto scale = op.getOperand(3).getDefiningOp<Torch::ConstantFloatOp>();
++    auto causal = op.getOperand(4).getDefiningOp<Torch::ConstantBoolOp>();
++    if (!scale || !causal || !std::isfinite(scale.getValue().convertToDouble()))
++      return op.emitOpError(
++          "requires finite constant attention scale and constant causal flag");
++    OperationState state(op.getLoc(), "tvela.scaled_dot_product_attention");
++    state.addOperands(adaptor.getOperands().take_front(3));
++    state.addTypes(getTypeConverter()->convertType(op.getType(0)));
++    state.addAttribute(
++        "scale", rewriter.getF32FloatAttr(scale.getValue().convertToDouble()));
++    state.addAttribute("causal", rewriter.getBoolAttr(causal.getValue()));
++    if (op->getNumOperands() == 6) {
++      auto gqa = op.getOperand(5).getDefiningOp<Torch::ConstantBoolOp>();
++      if (!gqa)
++        return op.emitOpError("requires a constant enable_gqa flag");
++      state.addAttribute("enable_gqa", rewriter.getBoolAttr(gqa.getValue()));
++    }
++    rewriter.replaceOp(op, rewriter.create(state)->getResults());
++    return success();
++  }
++};
++
++class ConvertDecodeAttentionOp
++    : public OpConversionPattern<Torch::OperatorOp> {
++public:
++  using OpConversionPattern::OpConversionPattern;
++  LogicalResult
++  matchAndRewrite(Torch::OperatorOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    if (op.getName() != "torch.tvela.decode_attention")
++      return failure();
++    auto scale = op.getOperand(4).getDefiningOp<Torch::ConstantFloatOp>();
++    if (!scale || !std::isfinite(scale.getValue().convertToDouble()))
++      return op.emitOpError("requires a finite constant attention scale");
++    OperationState state(op.getLoc(), "tvela.decode_attention");
++    state.addOperands(adaptor.getOperands().take_front(4));
++    state.addTypes(getTypeConverter()->convertType(op.getType(0)));
++    state.addAttribute(
++        "scale", rewriter.getF32FloatAttr(scale.getValue().convertToDouble()));
++    rewriter.replaceOp(op, rewriter.create(state)->getResults());
++    return success();
++  }
++};
++
+ class ConvertTVelaOpsPass final
+     : public PassWrapper<ConvertTVelaOpsPass,
+                          InterfacePass<FunctionOpInterface>> {
+@@ -143,6 +1085,36 @@ public:
+ 
+   void runOnOperation() override {
+     MLIRContext *context = &getContext();
++    RewritePatternSet fusionPatterns(context);
++    fusionPatterns.add<TorchRmsNormDecompositionLowering,
++                       TorchWeightedRmsNormLowering, TorchSwigluLowering,
++                       TorchRopeLowering>(context);
++    if (failed(applyPatternsGreedily(getOperation(), std::move(fusionPatterns)))) {
++      signalPassFailure();
++      return;
++    }
++    RewritePatternSet attentionPatterns(context);
++    attentionPatterns.add<TorchRmsNormDecompositionLowering, TorchScaledDotProductAttentionLowering,
++                          TorchMatmulAttentionLowering<Torch::AtenMatmulOp>,
++                          TorchMatmulAttentionLowering<Torch::AtenMmOp>,
++                          TorchMatmulAttentionLowering<Torch::AtenBmmOp>,
++                          TorchSoftmaxLowering<Torch::AtenSoftmaxIntOp>,
++                          TorchSoftmaxLowering<Torch::Aten_SoftmaxOp>,
++                          TorchVpuUnaryLowering<Torch::AtenReluOp>,
++                          TorchVpuUnaryLowering<Torch::AtenSigmoidOp>,
++                          TorchVpuUnaryLowering<Torch::AtenTanhOp>,
++                          TorchVpuUnaryLowering<Torch::AtenSiluOp>,
++                          TorchVpuUnaryLowering<Torch::AtenNegOp>,
++                          TorchVpuUnaryLowering<Torch::AtenCloneOp>,
++                          TorchVpuBinaryLowering<Torch::AtenAddTensorOp>,
++                          TorchVpuBinaryLowering<Torch::AtenMulTensorOp>,
++                          TorchRmsNormLowering, TorchBatchNormLowering>(
++        context);
++    if (failed(applyPatternsGreedily(getOperation(),
++                                     std::move(attentionPatterns)))) {
++      signalPassFailure();
++      return;
++    }
+     TypeConverter typeConverter;
+     typeConverter.addConversion([](Type type) { return type; });
+ 
+@@ -150,13 +1122,14 @@ public:
+     target.addLegalDialect<Torch::TorchDialect, TVelaCarrierDialect>();
+     TorchConversion::setupBackendTypeConversion(target, typeConverter);
+     target.addDynamicallyLegalOp<Torch::OperatorOp>([](Torch::OperatorOp op) {
+-      return op.getName() != kTorchVFRopeOpName &&
+-             op.getName() != kTorchTernaryMatmulOpName;
++      return !op.getName().starts_with("torch.tvela.");
+     });
+ 
+     RewritePatternSet patterns(context);
+-    patterns.add<ConvertVFRopeOp, ConvertTernaryMatmulOp>(typeConverter,
+-                                                          context);
++    patterns.add<ConvertScaledDotProductAttentionOp,
++                 ConvertDecodeAttentionOp, ConvertVFRopeOp,
++                 ConvertTernaryMatmulOp, ConvertAttentionOp, ConvertSoftmaxOp,
++                 ConvertVpuOp>(typeConverter, context);
+     if (failed(applyPartialConversion(getOperation(), target,
+                                       std::move(patterns))))
+       signalPassFailure();

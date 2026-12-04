@@ -14,6 +14,6 @@ config.excludes = ["CMakeLists.txt", "lit.cfg.py", "lit.site.cfg.py"]
 llvm_config.use_default_substitutions()
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
 llvm_config.add_tool_substitutions(
-    ["npu-opt"],
+    ["npu-opt", "npu-translate", "npu-llc", "lli"],
     [os.path.join(config.npu_obj_root, "bin"), config.llvm_tools_dir],
 )

@@ -9,6 +9,10 @@ set(NPU_TEST_DEPENDS
   FileCheck
   not
   npu-opt
+  npu-translate
+  npu-llc
+  llvm-readobj
+  lli
 )
 
 add_lit_testsuite(check-tests "Running the npu-mlir regression tests"

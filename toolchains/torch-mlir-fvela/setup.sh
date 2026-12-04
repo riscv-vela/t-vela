@@ -12,7 +12,11 @@ deps_dir="${script_dir}/.deps"
 source_dir="${deps_dir}/torch-mlir"
 venv_dir="${deps_dir}/venv"
 build_dir="${script_dir}/build"
-torch_mlir_patch="${script_dir}/patches/0001-preserve-tvela-ops-in-linalg.patch"
+
+if [[ -z "${PYTHON_BIN:-}" ]] && ! command -v "${python_bin}" >/dev/null 2>&1 && \
+    [[ -x "${deps_dir}/python312/bin/python" ]]; then
+  python_bin="${deps_dir}/python312/bin/python"
+fi
 
 if ! command -v "${python_bin}" >/dev/null 2>&1; then
   echo "error: ${python_bin} is required" >&2
@@ -38,13 +42,19 @@ if [[ "${actual_llvm_commit}" != "${TORCH_MLIR_LLVM_COMMIT}" ]]; then
   exit 1
 fi
 
-if git -C "${source_dir}" apply --check \
-    "${torch_mlir_patch}" >/dev/null 2>&1; then
-  git -C "${source_dir}" apply "${torch_mlir_patch}"
-else
-  echo "error: T-Vela torch-mlir patch does not match ${TORCH_MLIR_COMMIT}" >&2
-  exit 1
-fi
+for torch_mlir_patch in "${script_dir}"/patches/*.patch; do
+  if git -C "${source_dir}" apply --check \
+      "${torch_mlir_patch}" >/dev/null 2>&1; then
+    git -C "${source_dir}" apply "${torch_mlir_patch}"
+  elif git -C "${source_dir}" apply --reverse --check \
+      "${torch_mlir_patch}" >/dev/null 2>&1; then
+    # LLVM is a nested submodule; a previous setup may have patched it already.
+    echo "Already applied: $(basename "${torch_mlir_patch}")"
+  else
+    echo "error: patch $(basename "${torch_mlir_patch}") does not match ${TORCH_MLIR_COMMIT}" >&2
+    exit 1
+  fi
+done
 
 if [[ ! -x "${venv_dir}/bin/python" ]]; then
   "${python_bin}" -m venv --without-pip "${venv_dir}"
@@ -52,6 +62,10 @@ fi
 
 if [[ ! -x "${venv_dir}/bin/pip" ]]; then
   pip_bootstrap_python="${PIP_BOOTSTRAP_PYTHON:-${repo_root}/.conda-env/bin/python}"
+  if [[ ! -x "${pip_bootstrap_python}" ]] && \
+      "${python_bin}" -m pip --version >/dev/null 2>&1; then
+    pip_bootstrap_python="${python_bin}"
+  fi
   if [[ ! -x "${pip_bootstrap_python}" ]]; then
     echo "error: set PIP_BOOTSTRAP_PYTHON to a Python installation with pip" >&2
     exit 1

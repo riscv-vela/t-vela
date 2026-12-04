@@ -1,0 +1,12 @@
+diff --git a/externals/llvm-project/mlir/lib/Dialect/OpenACC/Transforms/ACCRecipeMaterialization.cpp b/externals/llvm-project/mlir/lib/Dialect/OpenACC/Transforms/ACCRecipeMaterialization.cpp
+--- a/externals/llvm-project/mlir/lib/Dialect/OpenACC/Transforms/ACCRecipeMaterialization.cpp
++++ b/externals/llvm-project/mlir/lib/Dialect/OpenACC/Transforms/ACCRecipeMaterialization.cpp
+@@ -369,7 +369,7 @@
+ template <typename OpTy>
+ LogicalResult ACCRecipeMaterialization::materializeForACCOp(
+     OpTy accOp, acc::OpenACCSupport &accSupport) const {
+-  assert(isa<ACC_COMPUTE_CONSTRUCT_AND_LOOP_OPS>(accOp));
++  assert((isa<ACC_COMPUTE_CONSTRUCT_AND_LOOP_OPS>(accOp)));
+ 
+   if (!accOp.getFirstprivateOperands().empty()) {
+     // Clear the firstprivate operands list so there will be no uses after
